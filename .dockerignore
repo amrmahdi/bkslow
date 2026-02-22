@@ -1,0 +1,7 @@
+bkslow
+*.exe
+*.test
+*.out
+.DS_Store
+.git
+.github
