@@ -217,6 +217,8 @@ func TestAnalyzeLog_NoSections(t *testing.T) {
 }
 
 func TestAnalyzeLog_PytestResults(t *testing.T) {
+	// Group sections always take priority when there are >= 2.
+	// Pytest parsing happens when drilling into a group section.
 	content := "~~~ Running command\n" +
 		"[2026-02-17T07:10:00Z] $ pytest ...\n" +
 		"[2026-02-17T07:10:02Z] tests/test_foo.py::test_bar[case0] INFO starting\n" +
@@ -236,7 +238,38 @@ func TestAnalyzeLog_PytestResults(t *testing.T) {
 	job := buildkite.Job{Name: "Test Job", State: "passed"}
 	analysis := AnalyzeLog(jobLog, job)
 
-	require.Len(t, analysis.Sections, 3, "should detect pytest tests instead of group sections")
+	require.Len(t, analysis.Sections, 2, "should show group sections as top level")
+
+	assert.Equal(t, "Running command", analysis.Sections[0].Name)
+	assert.Equal(t, time.Duration(0), analysis.Sections[0].Start)
+	assert.Equal(t, 1*time.Second, analysis.Sections[0].Duration)
+
+	assert.Equal(t, "Running exit hooks", analysis.Sections[1].Name)
+	assert.Equal(t, 1*time.Second, analysis.Sections[1].Start)
+	assert.Equal(t, 29*time.Second, analysis.Sections[1].Duration)
+}
+
+func TestAnalyzeLog_PytestFallback_SingleGroup(t *testing.T) {
+	// When there's only 1 group section, fall through to pytest parser.
+	content := "~~~ Running command\n" +
+		"[2026-02-17T07:10:00Z] $ pytest ...\n" +
+		"[2026-02-17T07:10:02Z] tests/test_foo.py::test_bar[case0] INFO starting\n" +
+		"[2026-02-17T07:10:02Z] some output\n" +
+		"[2026-02-17T07:10:12Z] PASSED\n" +
+		"[2026-02-17T07:10:12Z] tests/test_foo.py::test_bar[case1] INFO starting\n" +
+		"[2026-02-17T07:10:12Z] more output\n" +
+		"[2026-02-17T07:10:22Z] PASSED\n" +
+		"[2026-02-17T07:10:22Z] tests/test_foo.py::test_baz[case2] SKIPPED\n"
+
+	jobLog := buildkite.JobLog{
+		Content:     content,
+		HeaderTimes: []int64{0},
+	}
+
+	job := buildkite.Job{Name: "Test Job", State: "passed"}
+	analysis := AnalyzeLog(jobLog, job)
+
+	require.Len(t, analysis.Sections, 3, "should detect pytest tests when only 1 group section")
 
 	assert.Equal(t, "test_foo.py::test_bar[case0]", analysis.Sections[0].Name)
 	assert.Equal(t, "passed", analysis.Sections[0].State)
@@ -458,6 +491,137 @@ func TestAnalyzeLog_ShellCommands_NoTimestamps(t *testing.T) {
 
 	require.Len(t, analysis.Sections, 1, "should fall back to group sections without OSC timestamps")
 	assert.Equal(t, "Running command", analysis.Sections[0].Name)
+}
+
+func TestAnalyzeLog_PytestZeroDuration_FallsThrough(t *testing.T) {
+	// Pytest lines without timestamps produce zero durations.
+	// Parser should fall through to group sections which have HeaderTimes.
+	content := "~~~ Running command\n" +
+		"$ pytest -v\n" +
+		"~~~ Running tests\n" +
+		"tests/test_foo.py::test_bar PASSED\n" +
+		"tests/test_baz.py::test_qux PASSED\n" +
+		"~~~ Cleanup\n" +
+		"done\n"
+
+	jobLog := buildkite.JobLog{
+		Content:     content,
+		HeaderTimes: []int64{0, int64(5 * time.Second), int64(60 * time.Second), int64(65 * time.Second)},
+	}
+	job := buildkite.Job{
+		Name:       "Test Suite",
+		State:      "passed",
+		FinishedAt: buildkite.NewTimestamp(time.Unix(0, int64(70*time.Second))),
+	}
+
+	analysis := AnalyzeLog(jobLog, job)
+
+	// Should use group sections (3 sections with timing), NOT pytest (2 tests with 0s)
+	require.Len(t, analysis.Sections, 3, "should fall through to group sections when pytest has zero durations")
+	assert.Equal(t, "Running command", analysis.Sections[0].Name)
+	assert.Equal(t, "Running tests", analysis.Sections[1].Name)
+	assert.Equal(t, "Cleanup", analysis.Sections[2].Name)
+	assert.Equal(t, 55*time.Second, analysis.Sections[1].Duration)
+}
+
+func TestAnalyzeLog_GroupSectionsPreferredOverShell(t *testing.T) {
+	// When group sections outnumber shell commands, prefer group sections
+	// (they match the Buildkite UI).
+	baseMs := int64(5000000)
+	oscLine := func(ms int64, content string) string {
+		return "\x1b_bk;t=" + strconv.FormatInt(ms, 10) + "\x07" + content
+	}
+
+	content := oscLine(baseMs, "~~~ Bootstrapping") + "\n" +
+		oscLine(baseMs+1000, "$ cd /workspace") + "\n" +
+		oscLine(baseMs+1100, "$ git clone repo") + "\n" +
+		oscLine(baseMs+30000, "~~~ Running pre-command hook") + "\n" +
+		oscLine(baseMs+31000, "$ /hooks/pre-command") + "\n" +
+		oscLine(baseMs+60000, "~~~ Running commands") + "\n" +
+		oscLine(baseMs+61000, "$ bash run-tests.sh") + "\n" +
+		oscLine(baseMs+300000, "~~~ Cleanup") + "\n" +
+		oscLine(baseMs+301000, "done") + "\n"
+
+	startTime := time.Unix(0, baseMs*int64(time.Millisecond))
+	finishTime := time.Unix(0, (baseMs+310000)*int64(time.Millisecond))
+	jobLog := buildkite.JobLog{Content: content}
+	job := buildkite.Job{
+		Name:       "CI Job",
+		State:      "passed",
+		StartedAt:  buildkite.NewTimestamp(startTime),
+		FinishedAt: buildkite.NewTimestamp(finishTime),
+	}
+
+	analysis := AnalyzeLog(jobLog, job)
+
+	// 4 group sections vs 4 shell commands — group sections preferred (equal count)
+	require.Len(t, analysis.Sections, 4, "should prefer group sections over shell commands")
+	assert.Equal(t, "Bootstrapping", analysis.Sections[0].Name)
+	assert.Equal(t, "Running pre-command hook", analysis.Sections[1].Name)
+	assert.Equal(t, "Running commands", analysis.Sections[2].Name)
+	assert.Equal(t, "Cleanup", analysis.Sections[3].Name)
+
+	// Group sections should have non-zero durations from OSC timestamps
+	assert.True(t, analysis.Sections[0].Duration > 0)
+	assert.True(t, analysis.Sections[2].Duration > 0)
+}
+
+func TestHasSufficientTiming(t *testing.T) {
+	assert.False(t, hasSufficientTiming(nil, 0))
+	assert.False(t, hasSufficientTiming([]LogSection{{Duration: 0}, {Duration: 0}}, 10*time.Second))
+
+	// 1 of 2 = 50% count, but 1s of 10s = 10% coverage — not sufficient
+	assert.False(t, hasSufficientTiming([]LogSection{
+		{Duration: 0}, {Duration: time.Second},
+	}, 10*time.Second))
+
+	// 1 of 4 = 25% count — not sufficient
+	assert.False(t, hasSufficientTiming([]LogSection{
+		{Duration: 0}, {Duration: 0}, {Duration: 0}, {Duration: time.Second},
+	}, 2*time.Second))
+
+	// 2 of 4 = 50% count, 6s of 10s = 60% coverage — sufficient
+	assert.True(t, hasSufficientTiming([]LogSection{
+		{Duration: 0}, {Duration: 3 * time.Second}, {Duration: 0}, {Duration: 3 * time.Second},
+	}, 10*time.Second))
+
+	// All timed, good coverage — sufficient
+	assert.True(t, hasSufficientTiming([]LogSection{
+		{Duration: 5 * time.Second}, {Duration: 5 * time.Second},
+	}, 10*time.Second))
+
+	// totalDur 0 — skip coverage check, count check passes
+	assert.True(t, hasSufficientTiming([]LogSection{
+		{Duration: time.Second}, {Duration: time.Second},
+	}, 0))
+}
+
+func TestAnalyzeLog_GroupSections_LineRanges(t *testing.T) {
+	content := "~~~ Setting up\n" + // line 0
+		"line A\n" + // line 1
+		"line B\n" + // line 2
+		"~~~ Running command\n" + // line 3
+		"line C\n" + // line 4
+		"line D\n" + // line 5
+		"line E\n" // line 6
+
+	jobLog := buildkite.JobLog{
+		Content:     content,
+		HeaderTimes: []int64{0, int64(5 * time.Second)},
+	}
+	job := buildkite.Job{
+		Name:       "Line Range Job",
+		State:      "passed",
+		FinishedAt: buildkite.NewTimestamp(time.Unix(0, int64(10*time.Second))),
+	}
+
+	analysis := AnalyzeLog(jobLog, job)
+
+	require.Len(t, analysis.Sections, 2)
+	assert.Equal(t, 0, analysis.Sections[0].StartLine)
+	assert.Equal(t, 3, analysis.Sections[0].EndLine)
+	assert.Equal(t, 3, analysis.Sections[1].StartLine)
+	assert.Equal(t, 8, analysis.Sections[1].EndLine) // 8 because trailing \n creates an empty line
 }
 
 func TestAnalyzeLog_LabelFallback(t *testing.T) {

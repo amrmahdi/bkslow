@@ -16,6 +16,7 @@ import (
 	"github.com/amrmahdi/bkslow/internal/buildkite"
 	"github.com/amrmahdi/bkslow/internal/logparse"
 	"github.com/amrmahdi/bkslow/internal/render"
+	"github.com/amrmahdi/bkslow/internal/tui"
 )
 
 var (
@@ -28,6 +29,7 @@ var (
 	jsonOut        bool
 	rawLog         bool
 	forceWaterfall bool
+	tuiMode        bool
 	threshold      time.Duration
 )
 
@@ -75,6 +77,9 @@ Mode is auto-detected from the URL:
 	f.BoolVarP(&rawLog, "raw", "r", false, "dump full log (ANSI-stripped) instead of chart")
 	f.BoolVar(&forceWaterfall, "waterfall", false, "force waterfall mode even when job ID is present")
 
+	// Interactive
+	f.BoolVarP(&tuiMode, "tui", "i", false, "interactive TUI mode with keyboard navigation")
+
 	// Display
 	f.IntVarP(&width, "width", "w", 0, "terminal width override (default: auto-detect)")
 	f.IntVar(&nameWidth, "name-width", 40, "max name column width")
@@ -98,6 +103,7 @@ func groupedHelp(cmd *cobra.Command, _ []string) {
 		{"Authentication", []string{"token"}},
 		{"Waterfall mode", []string{"sort", "jobs", "hide-idle", "json"}},
 		{"Log analysis mode", []string{"raw", "waterfall"}},
+		{"Interactive", []string{"tui"}},
 		{"Display", []string{"width", "name-width", "threshold"}},
 	}
 
@@ -132,6 +138,10 @@ func run(cmd *cobra.Command, args []string) error {
 	apiToken := resolveToken(token, params.Org)
 	if apiToken == "" {
 		return fmt.Errorf("no API token found\nSet --token flag, BUILDKITE_API_TOKEN env var, or run: bk configure")
+	}
+
+	if tuiMode {
+		return tui.Run(apiToken, params)
 	}
 
 	// Resolve step ID to job ID if needed (sid -> find matching job in build)

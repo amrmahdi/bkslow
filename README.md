@@ -88,6 +88,46 @@ docker run --rm -t ghcr.io/amrmahdi/bkslow --token tok_xxx \
 | `--name-width` | | `40` | Max name column width |
 | `--threshold` | | `0` | Hide entries shorter than this (e.g. `5s`, `1m`) |
 
+### Interactive TUI
+
+Use `--tui` to launch an interactive terminal UI:
+
+```bash
+bkslow --tui "https://buildkite.com/myorg/pipeline/builds/123"
+```
+
+The TUI lets you browse the build waterfall, drill into jobs, and inspect log sections.
+
+**Navigation:**
+
+| Key | Action |
+|-----|--------|
+| `j`/`k` or `↑`/`↓` | Move cursor up/down |
+| `PgUp`/`PgDn` | Page up/down |
+| `Home`/`End` | Jump to top/bottom |
+| `Enter` or `→` | Drill into job/section |
+| `Esc` or `←` | Go back |
+| `q` | Quit |
+
+**Search/Filter (waterfall and job detail views):**
+
+| Key | Action |
+|-----|--------|
+| `/` | Start fuzzy search — list filters live as you type |
+| `↑`/`↓` | Navigate filtered results while typing |
+| `Enter` | Confirm filter |
+| `Esc` | Cancel search and restore previous view |
+| `n`/`N` | Cycle through filtered results (wraps around) |
+| `Esc` (with active filter) | Clear filter |
+
+**Search (log view):**
+
+| Key | Action |
+|-----|--------|
+| `/` | Search log content (highlights matches) |
+| `n`/`N` | Jump to next/previous match |
+| `Esc` | Clear search highlights |
+
 ### Examples
 
 Show the build waterfall, hiding anything under 10 seconds:

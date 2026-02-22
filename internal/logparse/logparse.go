@@ -18,11 +18,13 @@ type LogLine struct {
 
 // LogSection represents a named section of the log with timing info.
 type LogSection struct {
-	Name     string
-	State    string        // "passed", "failed", "skipped", "" for group sections
-	Start    time.Duration // relative to job start (first header time or first test)
-	Duration time.Duration
-	Lines    int
+	Name      string
+	State     string        // "passed", "failed", "skipped", "" for group sections
+	Start     time.Duration // relative to job start (first header time or first test)
+	Duration  time.Duration
+	Lines     int
+	StartLine int // first line index in the raw log (inclusive)
+	EndLine   int // last line index in the raw log (exclusive)
 }
 
 // LogAnalysis is the result of analyzing a job log.
@@ -509,22 +511,43 @@ func AnalyzeLog(jobLog buildkite.JobLog, job buildkite.Job) *LogAnalysis {
 		analysis.JobName = job.ID
 	}
 
-	// Try pytest test parsing first
-	tests := parseTestResults(lines, job)
-	if tests != nil {
+	// Group sections (~~~, ---, +++ markers) match the Buildkite UI timeline.
+	// Try them first; only fall back to specialized parsers when no groups exist.
+	groupSections, groupTotalDur := parseGroupSections(lines, jobLog.HeaderTimes, job)
+
+	if len(groupSections) >= 2 {
+		// Multiple group sections — use them (matches Buildkite UI).
+		analysis.Sections = groupSections
+		analysis.TotalDur = groupTotalDur
+	} else if tests := parseTestResults(lines, job); tests != nil && hasSufficientTiming(tests.sections, tests.totalDur) {
 		analysis.Sections = tests.sections
 		analysis.TotalDur = tests.totalDur
+		for i := range analysis.Sections {
+			analysis.Sections[i].StartLine = 0
+			analysis.Sections[i].EndLine = len(lines)
+		}
 	} else if docker := parseDockerBuildSteps(lines, job); docker != nil {
-		// Try docker build step parsing
 		analysis.Sections = docker.sections
 		analysis.TotalDur = docker.totalDur
-	} else if shell := parseShellCommands(lines, job); shell != nil {
-		// Try shell command parsing ($ prefix lines)
-		analysis.Sections = shell.sections
-		analysis.TotalDur = shell.totalDur
+		for i := range analysis.Sections {
+			analysis.Sections[i].StartLine = 0
+			analysis.Sections[i].EndLine = len(lines)
+		}
 	} else {
-		// Fall back to group-marker sections with HeaderTimes
-		analysis.Sections, analysis.TotalDur = parseGroupSections(lines, jobLog.HeaderTimes, job)
+		// No group sections (or only 1) and no specialized matches.
+		// Try shell commands, then fall back to the single group section if any.
+		shell := parseShellCommands(lines, job)
+		if shell != nil {
+			analysis.Sections = shell.sections
+			analysis.TotalDur = shell.totalDur
+			for i := range analysis.Sections {
+				analysis.Sections[i].StartLine = 0
+				analysis.Sections[i].EndLine = len(lines)
+			}
+		} else if len(groupSections) > 0 {
+			analysis.Sections = groupSections
+			analysis.TotalDur = groupTotalDur
+		}
 	}
 
 	// Extract error lines for failed jobs
@@ -693,22 +716,25 @@ func isInlineTestResult(content string) (testName string, ok bool) {
 // Falls back to OSC timestamps embedded in log lines when HeaderTimes is empty.
 func parseGroupSections(lines []string, headerTimes []int64, job buildkite.Job) ([]LogSection, time.Duration) {
 	type sectionInfo struct {
-		name    string
-		lines   int
-		oscTime time.Time // OSC timestamp from the group marker line
-		lastTs  time.Time // last OSC timestamp seen in this section
+		name      string
+		lines     int
+		oscTime   time.Time // OSC timestamp from the group marker line
+		lastTs    time.Time // last OSC timestamp seen in this section
+		startLine int       // line index of the group marker
+		endLine   int       // exclusive end line index
 	}
 	var sections []sectionInfo
 	currentLines := 0
 	inSection := false
 
-	for _, rawLine := range lines {
+	for lineIdx, rawLine := range lines {
 		ll := ParseLogLine(rawLine)
 
 		if ll.IsGroup {
 			// Update last timestamp of previous section
 			if inSection {
 				sections[len(sections)-1].lines = currentLines
+				sections[len(sections)-1].endLine = lineIdx
 				if !ll.Timestamp.IsZero() {
 					sections[len(sections)-1].lastTs = ll.Timestamp
 				}
@@ -718,8 +744,9 @@ func parseGroupSections(lines []string, headerTimes []int64, job buildkite.Job) 
 				name = name[4:]
 			}
 			sections = append(sections, sectionInfo{
-				name:    strings.TrimSpace(name),
-				oscTime: ll.Timestamp,
+				name:      strings.TrimSpace(name),
+				oscTime:   ll.Timestamp,
+				startLine: lineIdx,
 			})
 			currentLines = 0
 			inSection = true
@@ -735,6 +762,7 @@ func parseGroupSections(lines []string, headerTimes []int64, job buildkite.Job) 
 	}
 	if inSection && len(sections) > 0 {
 		sections[len(sections)-1].lines = currentLines
+		sections[len(sections)-1].endLine = len(lines)
 	}
 
 	// Determine timing source: prefer HeaderTimes, fall back to OSC timestamps
@@ -787,10 +815,12 @@ func parseGroupSections(lines []string, headerTimes []int64, job buildkite.Job) 
 		}
 
 		result = append(result, LogSection{
-			Name:     s.name,
-			Start:    start,
-			Duration: dur,
-			Lines:    s.lines,
+			Name:      s.name,
+			Start:     start,
+			Duration:  dur,
+			Lines:     s.lines,
+			StartLine: s.startLine,
+			EndLine:   s.endLine,
 		})
 		end := start + dur
 		if end > totalDur {
@@ -798,6 +828,70 @@ func parseGroupSections(lines []string, headerTimes []int64, job buildkite.Job) 
 		}
 	}
 	return result, totalDur
+}
+
+// hasSufficientTiming returns true if the parsed sections provide a meaningful
+// timing breakdown. Checks two criteria:
+//  1. At least half the sections must have non-zero duration.
+//  2. The sum of timed durations must cover at least half of totalDur.
+//
+// This prevents cases where a few timed tests pass the count threshold but
+// don't account for the actual job duration.
+func hasSufficientTiming(sections []LogSection, totalDur time.Duration) bool {
+	if len(sections) == 0 {
+		return false
+	}
+	timed := 0
+	var timedSum time.Duration
+	for _, s := range sections {
+		if s.Duration > 0 {
+			timed++
+			timedSum += s.Duration
+		}
+	}
+	if timed*2 < len(sections) {
+		return false
+	}
+	if totalDur > 0 && timedSum*2 < totalDur {
+		return false
+	}
+	return true
+}
+
+// AnalyzeSectionLines tries to parse a subset of log lines (from within a group
+// section) using the specialized parsers (pytest, docker, shell). Returns nil
+// if no sub-sections are found.
+func AnalyzeSectionLines(lines []string, sectionName, jobState string, job buildkite.Job) *LogAnalysis {
+	if len(lines) < 2 {
+		return nil
+	}
+
+	// Try specialized parsers on this section's lines
+	if tests := parseTestResults(lines, job); tests != nil && len(tests.sections) >= 2 {
+		return &LogAnalysis{
+			JobName:  sectionName,
+			JobState: jobState,
+			Sections: tests.sections,
+			TotalDur: tests.totalDur,
+		}
+	}
+	if docker := parseDockerBuildSteps(lines, job); docker != nil {
+		return &LogAnalysis{
+			JobName:  sectionName,
+			JobState: jobState,
+			Sections: docker.sections,
+			TotalDur: docker.totalDur,
+		}
+	}
+	if shell := parseShellCommands(lines, job); shell != nil {
+		return &LogAnalysis{
+			JobName:  sectionName,
+			JobState: jobState,
+			Sections: shell.sections,
+			TotalDur: shell.totalDur,
+		}
+	}
+	return nil
 }
 
 // extractErrors finds error-relevant lines from the log.

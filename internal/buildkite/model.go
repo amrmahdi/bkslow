@@ -25,6 +25,7 @@ func (tl Timeline) MarshalJSON() ([]byte, error) {
 		Name     string `json:"name"`
 		State    string `json:"state"`
 		JobType  string `json:"job_type"`
+		JobID    string `json:"job_id"`
 		QueueDur string `json:"queue_duration"`
 		ExecDur  string `json:"exec_duration"`
 		TotalDur string `json:"total_duration"`
@@ -51,6 +52,7 @@ func (tl Timeline) MarshalJSON() ([]byte, error) {
 			Name:     e.Name,
 			State:    e.State,
 			JobType:  e.JobType,
+			JobID:    e.JobID,
 			QueueDur: e.QueueDur.Round(time.Second).String(),
 			ExecDur:  e.ExecDur.Round(time.Second).String(),
 			TotalDur: e.TotalDur.Round(time.Second).String(),
@@ -64,6 +66,7 @@ type TimelineEntry struct {
 	Name       string
 	State      string
 	JobType    string
+	JobID      string
 	QueueStart time.Duration // relative to build creation
 	ExecStart  time.Duration
 	ExecEnd    time.Duration
@@ -104,6 +107,7 @@ func BuildTimeline(build buildkite.Build, params BuildParams, jobType string, so
 			Name:    name,
 			State:   state,
 			JobType: job.Type,
+			JobID:   job.ID,
 		}
 
 		// Queue start: prefer RunnableAt, fall back to ScheduledAt, then CreatedAt
