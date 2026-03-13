@@ -31,6 +31,7 @@ var (
 	forceWaterfall bool
 	tuiMode        bool
 	threshold      time.Duration
+	section        string
 )
 
 func newRootCmd() *cobra.Command {
@@ -76,6 +77,7 @@ Mode is auto-detected from the URL:
 	// Log analysis mode
 	f.BoolVarP(&rawLog, "raw", "r", false, "dump full log (ANSI-stripped) instead of chart")
 	f.BoolVar(&forceWaterfall, "waterfall", false, "force waterfall mode even when job ID is present")
+	f.StringVar(&section, "section", "", "drill into a matching group section by name (substring match)")
 
 	// Interactive
 	f.BoolVarP(&tuiMode, "tui", "i", false, "interactive TUI mode with keyboard navigation")
@@ -102,7 +104,7 @@ func groupedHelp(cmd *cobra.Command, _ []string) {
 	}{
 		{"Authentication", []string{"token"}},
 		{"Waterfall mode", []string{"sort", "jobs", "hide-idle", "json"}},
-		{"Log analysis mode", []string{"raw", "waterfall"}},
+		{"Log analysis mode", []string{"raw", "waterfall", "section"}},
 		{"Interactive", []string{"tui"}},
 		{"Display", []string{"width", "name-width", "threshold"}},
 	}
@@ -217,6 +219,53 @@ func runLogMode(apiToken string, params buildkite.BuildParams) error {
 
 	tl := buildkite.BuildTimeline(build, params, "all", "start", false)
 	analysis := logparse.AnalyzeLog(jobLog, matchedJob)
+
+	// Drill into a specific section if --section is set
+	if section != "" {
+		lines := strings.Split(jobLog.Content, "\n")
+		var found *logparse.LogSection
+		needle := strings.ToLower(section)
+		for i := range analysis.Sections {
+			if strings.Contains(strings.ToLower(analysis.Sections[i].Name), needle) {
+				found = &analysis.Sections[i]
+				break
+			}
+		}
+		if found == nil {
+			fmt.Fprintf(os.Stderr, "No section matching %q. Available sections:\n", section)
+			for _, s := range analysis.Sections {
+				fmt.Fprintf(os.Stderr, "  - %s\n", s.Name)
+			}
+			return fmt.Errorf("section %q not found", section)
+		}
+
+		startLine := found.StartLine
+		endLine := found.EndLine
+		if startLine < 0 {
+			startLine = 0
+		}
+		if endLine > len(lines) {
+			endLine = len(lines)
+		}
+		if startLine >= endLine {
+			startLine = 0
+			endLine = len(lines)
+		}
+
+		sectionLines := lines[startLine:endLine]
+		subAnalysis := logparse.AnalyzeSectionLines(sectionLines, found.Name, matchedJob.State, matchedJob)
+		if subAnalysis != nil && len(subAnalysis.Sections) >= 2 {
+			analysis = subAnalysis
+		} else {
+			// Section isn't expandable — show it as a single-entry analysis
+			analysis = &logparse.LogAnalysis{
+				JobName:  found.Name,
+				JobState: matchedJob.State,
+				Sections: []logparse.LogSection{*found},
+				TotalDur: found.Duration,
+			}
+		}
+	}
 
 	// Filter sections by minimum duration
 	if threshold > 0 {

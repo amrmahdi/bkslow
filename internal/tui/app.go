@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	gobuildkite "github.com/buildkite/go-buildkite/v4"
 
@@ -20,6 +21,7 @@ type activeView int
 const (
 	viewWaterfall activeView = iota
 	viewJobDetail
+	viewFileGroup // test files grouped by filename
 	viewSubDetail // expanded group section (pytest/docker/shell sub-sections)
 	viewLog
 )
@@ -70,10 +72,14 @@ type model struct {
 	currentSectionIdx int    // selected group section index when entering sub-detail
 	subDetailLines    []string // raw lines of the expanded section
 
+	// File group drill-down (pytest file grouping)
+	fileGroupSections *logparse.LogAnalysis // full per-test analysis (for filtering by file)
+
 	// Sub-models
 	spinner   spinner.Model
 	waterfall waterfallModel
 	jobDetail jobDetailModel
+	fileGroup jobDetailModel // test files grouped by filename
 	subDetail jobDetailModel // expanded group section sub-detail
 	logView   logViewModel
 }
@@ -140,6 +146,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case viewSubDetail:
 				m.subDetailLines = nil
+				if m.fileGroupSections != nil {
+					m.active = viewFileGroup
+				} else {
+					m.active = viewJobDetail
+				}
+				return m, nil
+			case viewFileGroup:
+				m.fileGroupSections = nil
 				m.active = viewJobDetail
 				return m, nil
 			case viewJobDetail:
@@ -160,6 +174,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.enterJob()
 			case viewJobDetail:
 				return m.enterSection()
+			case viewFileGroup:
+				return m.enterFileGroup()
 			case viewSubDetail:
 				return m.enterSubSection()
 			}
@@ -233,6 +249,8 @@ func (m model) View() tea.View {
 		content = m.waterfall.View()
 	case viewJobDetail:
 		content = m.jobDetail.View()
+	case viewFileGroup:
+		content = m.fileGroup.View()
 	case viewSubDetail:
 		content = m.subDetail.View()
 	case viewLog:
@@ -250,6 +268,8 @@ func (m model) hasActiveFilter() bool {
 		return m.waterfall.HasActiveFilter()
 	case viewJobDetail:
 		return m.jobDetail.HasActiveFilter()
+	case viewFileGroup:
+		return m.fileGroup.HasActiveFilter()
 	case viewSubDetail:
 		return m.subDetail.HasActiveFilter()
 	}
@@ -262,6 +282,8 @@ func (m model) isActiveSearching() bool {
 		return m.waterfall.IsSearching()
 	case viewJobDetail:
 		return m.jobDetail.IsSearching()
+	case viewFileGroup:
+		return m.fileGroup.IsSearching()
 	case viewSubDetail:
 		return m.subDetail.IsSearching()
 	case viewLog:
@@ -273,6 +295,7 @@ func (m model) isActiveSearching() bool {
 func (m model) resizeSubModels() model {
 	m.waterfall = m.waterfall.setSize(m.width, m.height)
 	m.jobDetail = m.jobDetail.setSize(m.width, m.height)
+	m.fileGroup = m.fileGroup.setSize(m.width, m.height)
 	m.subDetail = m.subDetail.setSize(m.width, m.height)
 	m.logView = m.logView.setSize(m.width, m.height)
 	return m
@@ -285,6 +308,8 @@ func (m model) updateActiveView(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.waterfall, cmd = m.waterfall.Update(msg)
 	case viewJobDetail:
 		m.jobDetail, cmd = m.jobDetail.Update(msg)
+	case viewFileGroup:
+		m.fileGroup, cmd = m.fileGroup.Update(msg)
 	case viewSubDetail:
 		m.subDetail, cmd = m.subDetail.Update(msg)
 	case viewLog:
@@ -352,7 +377,19 @@ func (m model) enterSection() (tea.Model, tea.Cmd) {
 	// Try to expand the section into sub-sections (pytest, docker, shell)
 	subAnalysis := logparse.AnalyzeSectionLines(rawLines, section.Name, m.jobDetail.jobState, matchedJob)
 	if subAnalysis != nil && len(subAnalysis.Sections) >= 2 {
+		// Try grouping by test file first
+		fileAnalysis := groupByTestFile(subAnalysis)
+		if fileAnalysis != nil {
+			m.subDetailLines = rawLines
+			m.fileGroupSections = subAnalysis
+			m.fileGroup = newJobDetail(fileAnalysis)
+			m.fileGroup = m.fileGroup.setSize(m.width, m.height)
+			m.active = viewFileGroup
+			return m, nil
+		}
+
 		m.subDetailLines = rawLines
+		m.fileGroupSections = nil
 		m.subDetail = newJobDetail(subAnalysis)
 		m.subDetail = m.subDetail.setSize(m.width, m.height)
 		m.active = viewSubDetail
@@ -361,9 +398,50 @@ func (m model) enterSection() (tea.Model, tea.Cmd) {
 
 	// Not expandable — show raw log
 	m.subDetailLines = nil
+	m.fileGroupSections = nil
 	m.logView = newLogView(section.Name, rawLines)
 	m.logView = m.logView.setSize(m.width, m.height)
 	m.active = viewLog
+	return m, nil
+}
+
+func (m model) enterFileGroup() (tea.Model, tea.Cmd) {
+	section := m.fileGroup.selectedSection()
+	if section == nil || m.fileGroupSections == nil {
+		return m, nil
+	}
+
+	// Extract filename from "filename.py (N tests)"
+	filename := section.Name
+	if idx := strings.Index(filename, " ("); idx != -1 {
+		filename = filename[:idx]
+	}
+
+	// Filter to tests from this file
+	var filtered []logparse.LogSection
+	prefix := filename + "::"
+	for _, s := range m.fileGroupSections.Sections {
+		if strings.HasPrefix(s.Name, prefix) {
+			stripped := s
+			stripped.Name = strings.TrimPrefix(s.Name, prefix)
+			filtered = append(filtered, stripped)
+		}
+	}
+
+	if len(filtered) == 0 {
+		return m, nil
+	}
+
+	fileAnalysis := &logparse.LogAnalysis{
+		JobName:  filename,
+		JobState: m.fileGroupSections.JobState,
+		Sections: filtered,
+		TotalDur: section.Duration,
+	}
+
+	m.subDetail = newJobDetail(fileAnalysis)
+	m.subDetail = m.subDetail.setSize(m.width, m.height)
+	m.active = viewSubDetail
 	return m, nil
 }
 
@@ -379,6 +457,78 @@ func (m model) enterSubSection() (tea.Model, tea.Cmd) {
 	m.logView = m.logView.setSize(m.width, m.height)
 	m.active = viewLog
 	return m, nil
+}
+
+// groupByTestFile groups pytest-style sections (name contains "::") by their
+// test file name, summing durations. Returns nil if fewer than 2 files found.
+func groupByTestFile(analysis *logparse.LogAnalysis) *logparse.LogAnalysis {
+	type fileInfo struct {
+		name      string
+		duration  time.Duration
+		start     time.Duration
+		end       time.Duration
+		count     int
+		hasFailed bool
+	}
+
+	files := make(map[string]*fileInfo)
+	var order []string
+
+	for _, s := range analysis.Sections {
+		parts := strings.SplitN(s.Name, "::", 2)
+		if len(parts) < 2 {
+			continue
+		}
+		filename := parts[0]
+
+		fi, ok := files[filename]
+		if !ok {
+			fi = &fileInfo{
+				name:  filename,
+				start: s.Start,
+				end:   s.Start + s.Duration,
+			}
+			files[filename] = fi
+			order = append(order, filename)
+		}
+		fi.duration += s.Duration
+		fi.count++
+		if s.Start < fi.start {
+			fi.start = s.Start
+		}
+		if endTime := s.Start + s.Duration; endTime > fi.end {
+			fi.end = endTime
+		}
+		if s.State == "failed" {
+			fi.hasFailed = true
+		}
+	}
+
+	if len(order) < 2 {
+		return nil
+	}
+
+	var sections []logparse.LogSection
+	for _, filename := range order {
+		fi := files[filename]
+		state := "passed"
+		if fi.hasFailed {
+			state = "failed"
+		}
+		sections = append(sections, logparse.LogSection{
+			Name:     fmt.Sprintf("%s (%d tests)", filename, fi.count),
+			State:    state,
+			Start:    fi.start,
+			Duration: fi.duration,
+		})
+	}
+
+	return &logparse.LogAnalysis{
+		JobName:  analysis.JobName,
+		JobState: analysis.JobState,
+		Sections: sections,
+		TotalDur: analysis.TotalDur,
+	}
 }
 
 // fetchBuild returns a command that fetches the build data.
